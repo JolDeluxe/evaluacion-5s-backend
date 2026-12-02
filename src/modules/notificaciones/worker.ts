@@ -30,6 +30,56 @@ import { enviarWhatsapp } from './proveedores/whatsapp';
 const workerId = `worker-${process.pid}-${randomUUID()}`;
 const MAX_INTENTOS = 5;
 
+type DatosGeneralResultados = {
+  resultadoGeneral?: number | null;
+  areas?: Array<{
+    area: { id: number; nombre: string };
+    resultadoMensual?: number | null;
+  }>;
+};
+
+/**
+ * Sincroniza en memoria el snapshot de `Notificacion.datos` con los resultados
+ * frescos consultados para el PDF, garantizando consistencia entre HTML y PDF
+ * al momento del despacho. Si no hay `datosGeneral`, conserva el snapshot original.
+ */
+export const sincronizarDatosResultadoMensual = (
+  datosOriginales: unknown,
+  datosGeneral: DatosGeneralResultados | null | undefined,
+): unknown => {
+  if (!datosGeneral || typeof datosOriginales !== 'object' || datosOriginales === null) {
+    return datosOriginales;
+  }
+
+  const payload = datosOriginales as Record<string, unknown>;
+  const areasFrescasPorNombre = new Map<string, number | null>();
+  for (const item of datosGeneral.areas ?? []) {
+    if (item.area?.nombre) {
+      areasFrescasPorNombre.set(item.area.nombre, item.resultadoMensual ?? null);
+    }
+  }
+
+  const areasActualizadas = Array.isArray(payload.areas)
+    ? payload.areas.map((areaItem) => {
+        if (typeof areaItem !== 'object' || areaItem === null) return areaItem;
+        const areaObj = areaItem as { nombre?: unknown; resultado?: unknown };
+        if (typeof areaObj.nombre === 'string' && areasFrescasPorNombre.has(areaObj.nombre)) {
+          return {
+            ...areaObj,
+            resultado: areasFrescasPorNombre.get(areaObj.nombre) ?? null,
+          };
+        }
+        return areaItem;
+      })
+    : payload.areas;
+
+  return {
+    ...payload,
+    areas: areasActualizadas,
+    resultadoGeneral: datosGeneral.resultadoGeneral ?? null,
+  };
+};
+
 export const procesarEntregasPendientes = async () => {
   const ahora = new Date();
 
@@ -260,7 +310,33 @@ const procesarEntrega = async (id: number) => {
         }
       }
 
-      const templateResult = resolverTemplate(entrega.notificacion.datos, {
+      const esResultadoMensual =
+        entrega.notificacion.tipo === TipoNotificacion.RESULTADO_MENSUAL_CORREO ||
+        datosPayload.templateName === 'monthly_results';
+
+      // Consultar resultados frescos una sola vez para sincronizar HTML y PDF.
+      // Si falla la consulta, se conserva el snapshot original como respaldo.
+      let datosGeneralResultados: Awaited<ReturnType<typeof obtenerResultadosGeneral>> | null = null;
+      if (esResultadoMensual) {
+        try {
+          const mesYMD = String(datosPayload.mes || '');
+          if (mesYMD) {
+            const authInterna = { usuarioId: 0, rol: RolUsuario.SUPER_ADMIN };
+            datosGeneralResultados = await obtenerResultadosGeneral(prisma, authInterna, {
+              tipo: 'mes',
+              mes: mesYMD,
+            });
+          }
+        } catch {
+          // Respaldo: continuar con snapshot original de entrega.notificacion.datos
+        }
+      }
+
+      const datosParaTemplate = esResultadoMensual
+        ? sincronizarDatosResultadoMensual(entrega.notificacion.datos, datosGeneralResultados)
+        : entrega.notificacion.datos;
+
+      const templateResult = resolverTemplate(datosParaTemplate, {
         titulo: entrega.notificacion.titulo,
         mensaje: entrega.notificacion.mensaje,
         ruta: entrega.notificacion.ruta,
@@ -287,21 +363,13 @@ const procesarEntrega = async (id: number) => {
         }
       }
 
-      // Adjuntar PDF de Resultados Generales para correos de resultados mensuales
-      if (
-        entrega.notificacion.tipo === TipoNotificacion.RESULTADO_MENSUAL_CORREO ||
-        datosPayload.templateName === 'monthly_results'
-      ) {
+      // Adjuntar PDF de Resultados Generales reutilizando los mismos resultados frescos del HTML
+      if (esResultadoMensual && datosGeneralResultados) {
         try {
           const mesYMD = String(datosPayload.mes || '');
           const mesEtiqueta = String(datosPayload.mesEtiqueta || mesYMD);
           if (mesYMD) {
-            const authInterna = { usuarioId: 0, rol: RolUsuario.SUPER_ADMIN };
-            const datosGeneral = await obtenerResultadosGeneral(prisma, authInterna, {
-              tipo: 'mes',
-              mes: mesYMD,
-            });
-            const pdfBuffer = await generarPdfResultadosGeneral(datosGeneral, mesEtiqueta);
+            const pdfBuffer = await generarPdfResultadosGeneral(datosGeneralResultados, mesEtiqueta);
             attachments.push({
               filename: `Resultados Generales 5S - ${mesYMD}.pdf`,
               content: pdfBuffer,

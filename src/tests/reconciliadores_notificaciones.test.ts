@@ -8,9 +8,13 @@ import {
   TipoArea,
   TipoNotificacion,
 } from '../generated/prisma/enums';
-import { primerDiaHabilMes, mesAnteriorDe } from '../utils/periodos';
+import { primerDiaHabilMes, mesAnteriorDe, construirSetDiasInhabiles } from '../utils/periodos';
+import { evaluarElegibilidadResultados } from '../modules/resultados/elegibilidad-mensual';
 import { reconciliarAsignaciones } from '../modules/notificaciones/reconciliador-asignaciones';
 import { reconciliarResultados } from '../modules/notificaciones/reconciliador-resultados';
+import { sincronizarDatosResultadoMensual } from '../modules/notificaciones/worker';
+import { resolverTemplate } from '../modules/notificaciones/templates';
+import { generarPdfResultadosGeneral } from '../modules/notificaciones/reportes/pdf-resultados';
 import {
   esErrorPermanenteSmtp,
   crearNotificacionUsuario,
@@ -77,6 +81,12 @@ class FakeDbTx {
   objetivos: any[] = [];
   asignacionesMensuales: any[] = [];
   asignacionesAuditoria: any[] = [];
+  diasInhabiles: Array<{ fecha: Date }> = [];
+  onNotificacionCreate?: (args: any) => Promise<void> | void;
+
+  diaInhabil = {
+    findMany: async () => this.diasInhabiles,
+  };
 
   area = {
     findMany: async () => this.areas,
@@ -176,6 +186,9 @@ class FakeDbTx {
       return res.sort((a, b) => (b.creadoEn?.getTime() || 0) - (a.creadoEn?.getTime() || 0));
     },
     create: async (args: any) => {
+      if (this.onNotificacionCreate) {
+        await this.onNotificacionCreate(args);
+      }
       const nuevo = { id: this.notificaciones.length + 1, ...args.data, creadoEn: new Date() };
       this.notificaciones.push(nuevo);
       return nuevo;
@@ -416,6 +429,395 @@ describe('Reconciliador de Resultados Mensuales', () => {
     const res2 = await reconciliarResultados(fakeTx as any, 2026, 8, fechaAhora);
     expect(res2.creadas).toBe(0);
     expect(res2.duplicadas).toBe(3);
+  });
+
+  test('Envío anticipado: cuando TODOS los objetivos computables de noviembre están completos al 2 de diciembre (antes de gracia), envía de inmediato y reejecución es idempotente', async () => {
+    const fakeTx = new FakeDbTx();
+    fakeTx.usuarios = [
+      { id: 40, nombre: 'Responsable Bordado', nombreUsuario: 'resp_bordado', correo: 'bordado@empresa.com', activo: true, rol: RolUsuario.AUDITOR },
+      { id: 41, nombre: 'Admin General', nombreUsuario: 'admin_gen', correo: 'admin@empresa.com', activo: true, rol: RolUsuario.ADMINISTRADOR },
+    ];
+    fakeTx.areas = [
+      { id: 201, codigo: 'B-1', nombre: 'BORDADO', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+      { id: 202, codigo: 'L-1', nombre: 'LASER', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+    ];
+    fakeTx.usuariosArea = [{ usuarioId: 40, areaId: 201 }];
+
+    // Noviembre 2026 termina el lunes 30 de noviembre -> 3 días hábiles de gracia vencen el jueves 3 de diciembre 23:59:59
+    fakeTx.objetivos = [
+      {
+        id: 2011,
+        areaId: 201,
+        anio: 2026,
+        mes: 11,
+        periodo: 1,
+        iniciaEn: new Date(2026, 10, 1, 0, 0, 0, 0),
+        terminaEn: new Date(2026, 10, 15, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: 11,
+        envioResultado: { id: 11, verificadoEn: new Date(2026, 10, 14), invalidadoEn: null, porcentaje: 96, respuestasAuditoria: [] },
+      },
+      {
+        id: 2012,
+        areaId: 201,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        iniciaEn: new Date(2026, 10, 16, 0, 0, 0, 0),
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: 12,
+        envioResultado: { id: 12, verificadoEn: new Date(2026, 11, 1), invalidadoEn: null, porcentaje: 94, respuestasAuditoria: [] },
+      },
+      {
+        id: 2021,
+        areaId: 202,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        iniciaEn: new Date(2026, 10, 16, 0, 0, 0, 0),
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: 13,
+        envioResultado: { id: 13, verificadoEn: new Date(2026, 11, 2), invalidadoEn: null, porcentaje: 90, respuestasAuditoria: [] },
+      },
+    ];
+
+    // Hoy es 2 de diciembre 2026 (aún dentro de los 3 días de gracia)
+    const dosDiciembre = new Date(2026, 11, 2, 10, 0, 0, 0);
+
+    const elegibilidad = await evaluarElegibilidadResultados(fakeTx as any, 2026, 11, dosDiciembre);
+    expect(elegibilidad.todosCompletos).toBe(true);
+    expect(elegibilidad.todosPostGracia).toBe(false);
+    expect(elegibilidad.puedeEnviar).toBe(true);
+    expect(elegibilidad.motivo).toBe('COMPLETADAS_ANTICIPADAMENTE');
+
+    // Llamado sin targetAnio/targetMes debe resolver mesAnteriorDe(2026, 12) = 2026-11
+    const res1 = await reconciliarResultados(fakeTx as any, undefined, undefined, dosDiciembre);
+    expect(res1.creadas).toBe(2);
+    expect(res1.duplicadas).toBe(0);
+
+    // Reejecución idempotente: no crea duplicados
+    const res2 = await reconciliarResultados(fakeTx as any, undefined, undefined, dosDiciembre);
+    expect(res2.creadas).toBe(0);
+    expect(res2.duplicadas).toBe(2);
+    expect(fakeTx.notificaciones.length).toBe(2);
+  });
+
+  test('Objetivos incompletos: espera antes de la gracia y envía al vencer los 3 días hábiles', async () => {
+    const fakeTx = new FakeDbTx();
+    fakeTx.usuarios = [
+      { id: 50, nombre: 'Admin', nombreUsuario: 'admin50', correo: 'admin50@empresa.com', activo: true, rol: RolUsuario.ADMINISTRADOR },
+    ];
+    fakeTx.areas = [
+      { id: 301, codigo: 'A-301', nombre: 'CORTE', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+      { id: 302, codigo: 'A-302', nombre: 'EMPAQUE', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+    ];
+    fakeTx.objetivos = [
+      {
+        id: 3012,
+        areaId: 301,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        iniciaEn: new Date(2026, 10, 16, 0, 0, 0, 0),
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: 31,
+        envioResultado: { id: 31, verificadoEn: new Date(2026, 10, 28), invalidadoEn: null, porcentaje: 91, respuestasAuditoria: [] },
+      },
+      {
+        id: 3022,
+        areaId: 302,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        iniciaEn: new Date(2026, 10, 16, 0, 0, 0, 0),
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: null,
+        envioResultado: null,
+      },
+    ];
+
+    // 2 de diciembre: 1 pendiente y aún en gracia -> NO envía
+    const antesDeGracia = new Date(2026, 11, 2, 12, 0, 0, 0);
+    const resAntes = await reconciliarResultados(fakeTx as any, 2026, 11, antesDeGracia);
+    expect(resAntes.creadas).toBe(0);
+    expect(fakeTx.notificaciones.length).toBe(0);
+
+    // 4 de diciembre: ya superó 3 días hábiles (mar 1, mié 2, jue 3) -> SÍ envía
+    const despuesDeGracia = new Date(2026, 11, 4, 0, 5, 0, 0);
+    const resDespues = await reconciliarResultados(fakeTx as any, 2026, 11, despuesDeGracia);
+    expect(resDespues.creadas).toBe(1);
+    expect(fakeTx.notificaciones.length).toBe(1);
+  });
+
+  test('Objetivos sin asignación en área vigente bloquean envío anticipado si no tienen resultado válido', async () => {
+    const fakeTx = new FakeDbTx();
+    fakeTx.areas = [
+      { id: 401, codigo: 'A-401', nombre: 'SIN ASIGNAR', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+    ];
+    // No hay registros en fakeTx.asignacionesAuditoria ni en fakeTx.asignacionesMensuales
+    fakeTx.objetivos = [
+      {
+        id: 4012,
+        areaId: 401,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: null,
+        envioResultado: null,
+      },
+    ];
+
+    const elegibilidad = await evaluarElegibilidadResultados(fakeTx as any, 2026, 11, new Date(2026, 11, 2, 9, 0, 0, 0));
+    expect(elegibilidad.objetivosTotales).toBe(1);
+    expect(elegibilidad.objetivosPendientes).toBe(1);
+    expect(elegibilidad.puedeEnviar).toBe(false);
+    expect(elegibilidad.motivo).toBe('PENDIENTE');
+  });
+
+  test('Objetivos cancelados y áreas NO_APLICA (fuera de vigencia) no bloquean el envío anticipado ni generan correos vacíos', async () => {
+    const fakeTx = new FakeDbTx();
+    fakeTx.areas = [
+      { id: 501, codigo: 'A-501', nombre: 'VIGENTE', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+      // Área cerrada al 31 de octubre 2026 -> en noviembre es NO_APLICA
+      { id: 502, codigo: 'A-502', nombre: 'CERRADA', tipo: TipoArea.OPERATIVA, activo: false, auditableDesde: null, auditableHasta: new Date('2026-10-31T23:59:59.000Z') },
+    ];
+
+    // Caso 1: Todos cancelados -> SIN_OBJETIVOS (no envía)
+    fakeTx.objetivos = [
+      {
+        id: 5011,
+        areaId: 501,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: new Date(2026, 10, 20),
+        envioResultado: null,
+      },
+    ];
+    const elegSoloCancelados = await evaluarElegibilidadResultados(fakeTx as any, 2026, 11, new Date(2026, 11, 2, 10, 0, 0, 0));
+    expect(elegSoloCancelados.puedeEnviar).toBe(false);
+    expect(elegSoloCancelados.motivo).toBe('SIN_OBJETIVOS');
+
+    // Caso 2: 1 vigente completo + 1 cancelado + 1 NO_APLICA sin resultado -> SÍ envía anticipadamente
+    fakeTx.objetivos = [
+      {
+        id: 5012,
+        areaId: 501,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: 51,
+        envioResultado: { id: 51, verificadoEn: new Date(2026, 10, 29), invalidadoEn: null, porcentaje: 97, respuestasAuditoria: [] },
+      },
+      {
+        id: 5013,
+        areaId: 501,
+        anio: 2026,
+        mes: 11,
+        periodo: 1,
+        terminaEn: new Date(2026, 10, 15, 23, 59, 59, 999),
+        canceladoEn: new Date(2026, 10, 10),
+        envioResultado: null,
+      },
+      {
+        id: 5022,
+        areaId: 502,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultado: null,
+      },
+    ];
+    const elegConNoAplica = await evaluarElegibilidadResultados(fakeTx as any, 2026, 11, new Date(2026, 11, 2, 10, 0, 0, 0));
+    expect(elegConNoAplica.objetivosTotales).toBe(1);
+    expect(elegConNoAplica.objetivosExcluidosNoAplica).toBe(1);
+    expect(elegConNoAplica.todosCompletos).toBe(true);
+    expect(elegConNoAplica.puedeEnviar).toBe(true);
+    expect(elegConNoAplica.motivo).toBe('COMPLETADAS_ANTICIPADAMENTE');
+  });
+
+  test('Resultado invalidado bloquea envío anticipado y resultado sustituido lo habilita', async () => {
+    const fakeTx = new FakeDbTx();
+    fakeTx.areas = [
+      { id: 601, codigo: 'A-601', nombre: 'CALIDAD', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+    ];
+    fakeTx.objetivos = [
+      {
+        id: 6012,
+        areaId: 601,
+        anio: 2026,
+        mes: 11,
+        periodo: 2,
+        terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: 61,
+        envioResultado: { id: 61, verificadoEn: new Date(2026, 10, 29), invalidadoEn: new Date(2026, 11, 1), porcentaje: 80, respuestasAuditoria: [] },
+      },
+    ];
+
+    const dosDiciembre = new Date(2026, 11, 2, 10, 0, 0, 0);
+    const elegInvalidado = await evaluarElegibilidadResultados(fakeTx as any, 2026, 11, dosDiciembre);
+    expect(elegInvalidado.todosCompletos).toBe(false);
+    expect(elegInvalidado.puedeEnviar).toBe(false);
+
+    // Se sustituye por un nuevo envío oficial válido
+    fakeTx.objetivos[0].envioResultadoId = 62;
+    fakeTx.objetivos[0].envioResultado = { id: 62, verificadoEn: new Date(2026, 11, 2), invalidadoEn: null, porcentaje: 95, respuestasAuditoria: [] };
+
+    const elegSustituido = await evaluarElegibilidadResultados(fakeTx as any, 2026, 11, dosDiciembre);
+    expect(elegSustituido.todosCompletos).toBe(true);
+    expect(elegSustituido.puedeEnviar).toBe(true);
+    expect(elegSustituido.motivo).toBe('COMPLETADAS_ANTICIPADAMENTE');
+  });
+
+  test('Días inhábiles registrados en BD y fines de semana extienden correctamente los 3 días hábiles de gracia', async () => {
+    const fakeTx = new FakeDbTx();
+    fakeTx.areas = [
+      { id: 701, codigo: 'A-701', nombre: 'ALMACEN', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+    ];
+    // Octubre 2026 termina el sábado 31 de octubre 2026.
+    // Sin festivos: 3 días hábiles = lun 2 nov, mar 3 nov, mié 4 nov -> vence 4 nov 23:59:59.
+    // Con lunes 2 de noviembre como día inhábil (@db.Date UTC): 3 días hábiles = mar 3, mié 4, jue 5 nov -> vence 5 nov 23:59:59.
+    fakeTx.diasInhabiles = [{ fecha: new Date('2026-11-02T00:00:00.000Z') }];
+    expect(construirSetDiasInhabiles(fakeTx.diasInhabiles).has('2026-11-02')).toBe(true);
+
+    fakeTx.objetivos = [
+      {
+        id: 7012,
+        areaId: 701,
+        anio: 2026,
+        mes: 10,
+        periodo: 2,
+        terminaEn: new Date(2026, 9, 31, 23, 59, 59, 999),
+        canceladoEn: null,
+        envioResultadoId: null,
+        envioResultado: null,
+      },
+    ];
+
+    // Jueves 5 de noviembre a las 10:00 AM -> aún en gracia por el día inhábil del lunes 2
+    const jueves5Nov = new Date(2026, 10, 5, 10, 0, 0, 0);
+    const elegJueves = await evaluarElegibilidadResultados(fakeTx as any, 2026, 10, jueves5Nov);
+    expect(elegJueves.todosPostGracia).toBe(false);
+    expect(elegJueves.puedeEnviar).toBe(false);
+
+    // Viernes 6 de noviembre a las 00:05 AM -> ya superó los 3 días hábiles
+    const viernes6Nov = new Date(2026, 10, 6, 0, 5, 0, 0);
+    const elegViernes = await evaluarElegibilidadResultados(fakeTx as any, 2026, 10, viernes6Nov);
+    expect(elegViernes.todosPostGracia).toBe(true);
+    expect(elegViernes.puedeEnviar).toBe(true);
+    expect(elegViernes.motivo).toBe('POST_GRACIA');
+  });
+
+  test('Manejo de P2002: colisión concurrente por claveDedupe se cuenta como duplicada; P2002 de otra restricción se propaga', async () => {
+    const crearEscenarioBase = () => {
+      const fakeTx = new FakeDbTx();
+      fakeTx.usuarios = [
+        { id: 80, nombre: 'Admin Uno', nombreUsuario: 'admin80', correo: 'admin80@empresa.com', activo: true, rol: RolUsuario.ADMINISTRADOR },
+        { id: 81, nombre: 'Admin Dos', nombreUsuario: 'admin81', correo: 'admin81@empresa.com', activo: true, rol: RolUsuario.ADMINISTRADOR },
+      ];
+      fakeTx.areas = [
+        { id: 801, codigo: 'A-801', nombre: 'ENSAMBLE', tipo: TipoArea.OPERATIVA, activo: true, auditableDesde: null, auditableHasta: null },
+      ];
+      fakeTx.objetivos = [
+        {
+          id: 8012,
+          areaId: 801,
+          anio: 2026,
+          mes: 11,
+          periodo: 2,
+          terminaEn: new Date(2026, 10, 30, 23, 59, 59, 999),
+          canceladoEn: null,
+          envioResultadoId: 81,
+          envioResultado: { id: 81, verificadoEn: new Date(2026, 10, 29), invalidadoEn: null, porcentaje: 93, respuestasAuditoria: [] },
+        },
+      ];
+      return fakeTx;
+    };
+
+    // Caso 1: Colisión concurrente real en claveDedupe (sin meta.target, como puede devolver MariaDB adapter)
+    const txColision = crearEscenarioBase();
+    txColision.onNotificacionCreate = (args: any) => {
+      if (args.data.usuarioId === 80) {
+        // Simula que otra ejecución insertó justo antes la misma claveDedupe
+        txColision.notificaciones.push({ id: 999, ...args.data, creadoEn: new Date() });
+        const err = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
+        throw err;
+      }
+    };
+
+    const resColision = await reconciliarResultados(txColision as any, 2026, 11, new Date(2026, 11, 2, 10, 0, 0, 0));
+    expect(resColision.duplicadas).toBe(1);
+    expect(resColision.creadas).toBe(1); // El segundo admin sí se crea normalmente
+
+    // Caso 2: Error P2002 de OTRA restricción -> debe propagarse sin ocultarse
+    const txOtraRestriccion = crearEscenarioBase();
+    txOtraRestriccion.onNotificacionCreate = () => {
+      const err = Object.assign(new Error('Unique constraint failed on other column'), {
+        code: 'P2002',
+        meta: { target: ['otra_restriccion_unica'] },
+      });
+      throw err;
+    };
+
+    await expect(
+      reconciliarResultados(txOtraRestriccion as any, 2026, 11, new Date(2026, 11, 2, 10, 0, 0, 0)),
+    ).rejects.toThrow('Unique constraint failed on other column');
+  });
+
+  test('Consistencia entre HTML y PDF: sincronizarDatosResultadoMensual refleja cambios ocurridos mientras la entrega estaba PENDIENTE y conserva respaldo si falla', async () => {
+    const snapshotInicial = {
+      templateName: 'monthly_results' as const,
+      templateVersion: 'v1' as const,
+      destinatarioNombre: 'Andrea Resp',
+      mes: '2026-11',
+      mesEtiqueta: 'Noviembre 2026',
+      areas: [{ nombre: 'BORDADO', resultado: 82.0 }],
+      resultadoGeneral: 82.0,
+      urlResultados: 'https://app.test/resultados/general?tipo=mes&mes=2026-11',
+    };
+
+    // Mientras la entrega estaba PENDIENTE, se sustituyó el envío oficial de BORDADO a 96.5%
+    const datosFrescos = {
+      resultadoGeneral: 96.5,
+      areas: [
+        { area: { id: 201, nombre: 'BORDADO', codigo: 'B-1', tipo: TipoArea.OPERATIVA }, resultadoMensual: 96.5, periodos: [] },
+      ],
+    };
+
+    const sincronizado = sincronizarDatosResultadoMensual(snapshotInicial, datosFrescos);
+    const renderActualizado = resolverTemplate(sincronizado, {
+      titulo: 'Resultados 5S — Noviembre 2026',
+      mensaje: '',
+      ruta: null,
+    });
+    expect(renderActualizado).not.toBeNull();
+    expect(renderActualizado!.html).toContain('96.5%');
+    expect(renderActualizado!.html).not.toContain('82.0%');
+
+    // El PDF generado con los mismos datos frescos produce un buffer válido
+    const pdfBuffer = await generarPdfResultadosGeneral(datosFrescos, 'Noviembre 2026');
+    expect(pdfBuffer.length).toBeGreaterThan(500);
+
+    // Respaldo: si falla la consulta (datosGeneral = null), conserva el snapshot original
+    const respaldo = sincronizarDatosResultadoMensual(snapshotInicial, null);
+    const renderRespaldo = resolverTemplate(respaldo, {
+      titulo: 'Resultados 5S — Noviembre 2026',
+      mensaje: '',
+      ruta: null,
+    });
+    expect(renderRespaldo!.html).toContain('82.0%');
   });
 
   describe('Lista Blanca de Canales de Entrega (Whitelist CORREO)', () => {

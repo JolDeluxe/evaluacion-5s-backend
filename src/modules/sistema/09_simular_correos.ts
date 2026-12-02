@@ -4,7 +4,6 @@ import { prisma } from '../../db';
 import { EstadoAsignacionAuditoria, RolUsuario } from '../../generated/prisma/enums';
 import { normalizarCorreo } from '../../utils/crypto';
 import {
-  calcularCierreConGracia,
   evaluarVentanaRecordatorioPeriodo,
   mesAnteriorDe,
   MESES_NOMBRES,
@@ -14,6 +13,7 @@ import {
 } from '../../utils/periodos';
 import { responder } from '../../utils/respuesta';
 import { obtenerVistaMensual } from '../asignaciones/programacion_mensual';
+import { evaluarElegibilidadResultados } from '../resultados/elegibilidad-mensual';
 import { obtenerResultadosGeneral } from '../resultados/servicio';
 
 const esquemaSimulacion = z.object({
@@ -262,14 +262,7 @@ export const simularCorreosSistema = async (req: Request, res: Response) => {
   const yyyyMM = `${anio}-${String(mes).padStart(2, '0')}`;
   const mesEtiqueta = `${MESES_NOMBRES[mes - 1]} ${anio}`;
 
-  const objetivos = await prisma.objetivoAuditoria.findMany({
-    where: { anio, mes, canceladoEn: null },
-    select: { id: true, terminaEn: true, nombreAreaSnapshot: true },
-  });
-
-  const todosPostGracia = objetivos.length > 0 && objetivos.every(
-    (obj) => ahora > calcularCierreConGracia(obj.terminaEn)
-  );
+  const elegibilidad = await evaluarElegibilidadResultados(prisma, anio, mes, ahora);
 
   const authInterna = { usuarioId: 0, rol: RolUsuario.SUPER_ADMIN };
   const datosGeneral = await obtenerResultadosGeneral(prisma, authInterna, {
@@ -378,8 +371,14 @@ export const simularCorreosSistema = async (req: Request, res: Response) => {
       anio,
       mes,
       mesEtiqueta,
-      objetivosTotales: objetivos.length,
-      todosPostGracia,
+      objetivosTotales: elegibilidad.objetivosTotales,
+      objetivosCompletados: elegibilidad.objetivosCompletados,
+      objetivosPendientes: elegibilidad.objetivosPendientes,
+      objetivosExcluidosNoAplica: elegibilidad.objetivosExcluidosNoAplica,
+      todosCompletos: elegibilidad.todosCompletos,
+      todosPostGracia: elegibilidad.todosPostGracia,
+      puedeEnviar: elegibilidad.puedeEnviar,
+      motivoElegibilidad: elegibilidad.motivo,
       resultadoGeneral: datosGeneral.resultadoGeneral ?? null,
       resumen: {
         totalDestinatarios: destinatarios.length,

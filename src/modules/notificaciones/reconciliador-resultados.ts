@@ -7,10 +7,29 @@ import {
   TipoNotificacion,
 } from '../../generated/prisma/enums';
 import { hashSha256, normalizarCorreo } from '../../utils/crypto';
-import { calcularCierreConGracia, mesAnteriorDe, MESES_NOMBRES } from '../../utils/periodos';
+import { mesAnteriorDe, MESES_NOMBRES } from '../../utils/periodos';
 import { appUrl } from '../../utils/app-urls';
+import { evaluarElegibilidadResultados } from '../resultados/elegibilidad-mensual';
 import { obtenerResultadosGeneral } from '../resultados/servicio';
 import { crearTokenDescargaPdf } from '../resultados/token_descarga_pdf';
+
+const esErrorP2002 = (error: unknown): error is { code: string; meta?: { target?: unknown } } => (
+  typeof error === 'object'
+  && error !== null
+  && 'code' in error
+  && (error as { code?: unknown }).code === 'P2002'
+);
+
+const targetIndicaOtraRestriccion = (target: unknown): boolean => {
+  if (target === undefined || target === null) return false;
+  const valores = Array.isArray(target) ? target.map(String) : [String(target)];
+  if (valores.length === 0) return false;
+  const coincideClaveDedupe = valores.some((v) => {
+    const normalizado = v.toLowerCase();
+    return normalizado.includes('clavededupe') || normalizado.includes('clave_dedupe');
+  });
+  return !coincideClaveDedupe;
+};
 
 export type ResultadoReconciliacionResultados = {
   revisados: number;
@@ -21,11 +40,14 @@ export type ResultadoReconciliacionResultados = {
 
 /**
  * Reconcilia de forma idempotente las obligaciones de notificación por correo
- * para los resultados mensuales definitivos (post-cierre de periodo de gracia).
+ * para los resultados mensuales definitivos.
  *
  * Reglas:
  * - Se ejecuta para el mes indicado (o por defecto el mes inmediatamente anterior).
- * - Verifica que TODOS los objetivos activos del mes hayan superado su fecha límite con días de gracia.
+ * - Se habilita cuando existen objetivos computables y se cumple cualquiera de:
+ *   A) Todos los objetivos computables tienen un `envioResultado` válido (envío anticipado).
+ *   B) Todos los objetivos computables superaron su fecha límite + 3 días hábiles de gracia
+ *      respetando la tabla `dias_inhabiles`.
  * - Consume directamente el servicio canónico de Resultados (obtenerResultadosGeneral).
  * - Consolidación por usuario: claveDedupe = "resultado-mensual-correo:{usuarioId}:{YYYY-MM}".
  * - Un usuario responsable de múltiples áreas recibe UN SOLO correo con todas sus áreas + resultado general.
@@ -47,22 +69,10 @@ export const reconciliarResultados = async (
   const yyyyMM = `${anio}-${String(mes).padStart(2, '0')}`;
   const mesEtiqueta = `${MESES_NOMBRES[mes - 1]} ${anio}`;
 
-  // 1. Verificar si existen objetivos y si TODOS superaron su periodo de gracia
-  const objetivos = await tx.objetivoAuditoria.findMany({
-    where: { anio, mes, canceladoEn: null },
-    select: { id: true, terminaEn: true },
-  });
+  // 1. Verificar elegibilidad del mes (todos completos anticipadamente O todos post-gracia con días inhábiles)
+  const elegibilidad = await evaluarElegibilidadResultados(tx, anio, mes, ahora);
 
-  if (objetivos.length === 0) {
-    return { revisados: 0, creadas: 0, duplicadas: 0, sinCorreo: 0 };
-  }
-
-  const todosPostGracia = objetivos.every(
-    (obj) => ahora > calcularCierreConGracia(obj.terminaEn),
-  );
-
-  if (!todosPostGracia) {
-    // Aún en período de gracia para al menos un objetivo
+  if (!elegibilidad.puedeEnviar) {
     return { revisados: 0, creadas: 0, duplicadas: 0, sinCorreo: 0 };
   }
 
@@ -176,17 +186,29 @@ export const reconciliarResultados = async (
       urlDescargaPdf,
     };
 
-    const notificacion = await tx.notificacion.create({
-      data: {
-        usuarioId: usuario.id,
-        claveDedupe,
-        tipo: TipoNotificacion.RESULTADO_MENSUAL_CORREO,
-        titulo: `Resultados 5S — ${mesEtiqueta}`,
-        mensaje,
-        ruta: `/resultados/general?tipo=mes&mes=${yyyyMM}`,
-        datos: payloadDatos,
-      },
-    });
+    let notificacion;
+    try {
+      notificacion = await tx.notificacion.create({
+        data: {
+          usuarioId: usuario.id,
+          claveDedupe,
+          tipo: TipoNotificacion.RESULTADO_MENSUAL_CORREO,
+          titulo: `Resultados 5S — ${mesEtiqueta}`,
+          mensaje,
+          ruta: `/resultados/general?tipo=mes&mes=${yyyyMM}`,
+          datos: payloadDatos,
+        },
+      });
+    } catch (error) {
+      if (esErrorP2002(error) && !targetIndicaOtraRestriccion(error.meta?.target)) {
+        const colision = await tx.notificacion.findUnique({ where: { claveDedupe } });
+        if (colision) {
+          duplicadas += 1;
+          continue;
+        }
+      }
+      throw error;
+    }
 
     const correoNormalizado = normalizarCorreo(usuario.correo);
     if (correoNormalizado) {

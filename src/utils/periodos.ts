@@ -21,6 +21,15 @@ type ObjetivoConPeriodo = Pick<ObjetivoAuditoria, 'id' | 'areaId' | 'envioResult
   enviosAuditoria?: Pick<EnvioAuditoria, 'id' | 'verificadoEn' | 'invalidadoEn' | 'porcentaje'>[];
 };
 
+export const construirSetDiasInhabiles = (
+  dias: ReadonlyArray<{ fecha: Date | string }>,
+): Set<string> => new Set(
+  dias.map((d) => {
+    const f = new Date(d.fecha);
+    return `${f.getUTCFullYear()}-${String(f.getUTCMonth() + 1).padStart(2, '0')}-${String(f.getUTCDate()).padStart(2, '0')}`;
+  }),
+);
+
 export const esDiaHabil = (fecha: Date, diasInhabilesFechas?: Set<string>): boolean => {
   const dia = fecha.getDay();
   if (dia === 0 || dia === 6) return false;
