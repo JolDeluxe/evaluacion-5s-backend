@@ -545,6 +545,123 @@ const obtenerObjetivosMes = async (
   return objetivos.filter((obj) => areasPermitidasPorTipo.has(obj.areaId));
 };
 
+export const obtenerResultadosAreasPorAnio = async (
+  tx: PrismaTransaction,
+  autenticacion: AutenticacionResultados,
+  rawAnio: unknown,
+) => {
+  const ahora = new Date();
+  const anio = rawAnio === undefined ? ahora.getFullYear() : Number(rawAnio);
+  if (!Number.isInteger(anio) || anio < 2020 || anio > 2100) {
+    throw solicitudInvalida('El anio no es valido');
+  }
+
+  const areaIdsDetalle = await obtenerAreaIdsConDetalle(tx, autenticacion);
+  const areaIdsPropias = await obtenerAreaIdsPropias(tx, autenticacion);
+
+  const objetivos = await tx.objetivoAuditoria.findMany({
+    where: {
+      ...(areaIdsDetalle === null ? {} : { areaId: { in: areaIdsDetalle } }),
+      anio,
+      periodo: { in: [1, 2] },
+    },
+    include: {
+      area: {
+        select: {
+          activo: true,
+          auditableDesde: true,
+          auditableHasta: true,
+        },
+      },
+      envioResultado: {
+        include: {
+          asignacionAuditoria: {
+            select: {
+              auditorId: true,
+              auditor: { select: { nombre: true } },
+            },
+          },
+          respuestasAuditoria: {
+            select: {
+              id: true,
+              cumple: true,
+              preguntaFormulario: {
+                select: {
+                  id: true,
+                  texto: true,
+                  seccionFormulario: {
+                    select: {
+                      id: true,
+                      nombre: true,
+                    },
+                  },
+                },
+              },
+              fotosAuditoria: { select: { id: true } },
+            },
+          },
+        },
+      },
+    },
+    orderBy: [
+      { mes: 'desc' },
+      { nombreAreaSnapshot: 'asc' },
+      { periodo: 'asc' },
+    ],
+  });
+
+  const porMes = new Map<number, typeof objetivos>();
+  for (const obj of objetivos) {
+    const lista = porMes.get(obj.mes) ?? [];
+    lista.push(obj);
+    porMes.set(obj.mes, lista);
+  }
+
+  const mesesOrdenados = [...porMes.keys()].sort((a, b) => b - a);
+  const meses = mesesOrdenados.map((numMes) => {
+    const objsMes = porMes.get(numMes) ?? [];
+    const objetivosPorArea = new Map<number, typeof objsMes>();
+    for (const obj of objsMes) {
+      const lista = objetivosPorArea.get(obj.areaId) ?? [];
+      lista.push(obj);
+      objetivosPorArea.set(obj.areaId, lista);
+    }
+
+    const areas = [...objetivosPorArea.entries()]
+      .map(([areaId, objsArea]) => construirAreaDto(areaId, objsArea, areaIdsPropias))
+      .sort((a, b) => {
+        const resultadoA = a.resultadoMensual ?? -1;
+        const resultadoB = b.resultadoMensual ?? -1;
+        const porResultado = resultadoB - resultadoA;
+        if (porResultado !== 0) return porResultado;
+
+        const realA = a.periodos.filter((p) => p.completado).length;
+        const realB = b.periodos.filter((p) => p.completado).length;
+        const porRealizados = realB - realA;
+        if (porRealizados !== 0) return porRealizados;
+
+        return a.area.nombre.localeCompare(b.area.nombre, 'es');
+      });
+
+    return {
+      mes: {
+        anio,
+        mes: numMes,
+        clave: `${anio}-${String(numMes).padStart(2, '0')}`,
+        etiqueta: `${MESES[numMes - 1]} ${anio}`,
+      },
+      areas,
+    };
+  });
+
+  return {
+    anio,
+    alcance: puedeAdministrar5S(autenticacion?.rol) ? 'GENERAL' : 'MIS_AREAS',
+    puedeVerGeneral: puedeAdministrar5S(autenticacion?.rol),
+    meses,
+  };
+};
+
 export const obtenerResultadosAreas = async (
   tx: PrismaTransaction,
   autenticacion: AutenticacionResultados,
