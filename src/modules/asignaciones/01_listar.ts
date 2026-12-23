@@ -9,6 +9,7 @@ import { obtenerPaginacion } from '../../utils/paginacion';
 import { puedeAdministrar5S } from '../../utils/permisos';
 import { responderLista } from '../../utils/respuesta';
 import { calcularCierreConGracia, obtenerPeriodoInmediatamenteAnterior, obtenerAsignacionesBloqueadorasPeriodoAnterior, construirPayloadBloqueoPeriodoAnterior } from '../../utils/periodos';
+import { determinarEstadoChip } from '../cumplimientos/servicio_kpi';
 
 const esquemaQuery = z
   .object({
@@ -30,12 +31,16 @@ const mismoDia = (d1: Date, d2: Date) => (
 
 const mapearResultadoAuditoria = (asig: {
   auditorId: number;
+  reabiertaHasta?: Date | string | null;
   objetivoAuditoria: {
     terminaEn: Date | string;
+    envioResultadoId?: number | null;
+    canceladoEn?: Date | string | null;
     envioResultado?: {
       invalidadoEn?: Date | string | null;
       realizadaATiempo?: boolean | null;
       verificadoEn?: Date | string | null;
+      finalizadoEn?: Date | string | null;
       porcentaje?: Prisma.Decimal | number | string | null;
       enviadoPorUsuarioId?: number | null;
       enlaceInvitadoId?: number | null;
@@ -43,17 +48,38 @@ const mapearResultadoAuditoria = (asig: {
       enviadoPorUsuario?: { nombre?: string | null } | null;
     } | null;
   };
-}) => {
+}, ahora = new Date()) => {
   const objetivo = asig.objetivoAuditoria;
   const envio = objetivo.envioResultado;
   const realizada = Boolean(envio && !envio.invalidadoEn);
   const realizadaATiempoCalculada = envio?.verificadoEn
     ? new Date(envio.verificadoEn) <= new Date(objetivo.terminaEn)
     : false;
+  const realizadaATiempo = Boolean(envio?.realizadaATiempo ?? realizadaATiempoCalculada);
+  const fechaRealizacion = realizada
+    ? (envio?.verificadoEn ?? envio?.finalizadoEn ?? null)
+    : null;
+  const estadoChip = determinarEstadoChip(
+    {
+      terminaEn: new Date(objetivo.terminaEn),
+      envioResultadoId: objetivo.envioResultadoId ?? null,
+      canceladoEn: objetivo.canceladoEn ? new Date(objetivo.canceladoEn) : null,
+    },
+    envio
+      ? {
+          realizadaATiempo,
+          invalidadoEn: envio.invalidadoEn ? new Date(envio.invalidadoEn) : null,
+        }
+      : null,
+    ahora,
+    asig.reabiertaHasta ? new Date(asig.reabiertaHasta) : null,
+  );
 
   return {
     realizada,
-    realizadaATiempo: Boolean(envio?.realizadaATiempo ?? realizadaATiempoCalculada),
+    realizadaATiempo,
+    estadoChip,
+    fechaRealizacion,
     porcentaje: realizada && envio?.porcentaje != null ? Number(envio.porcentaje) : null,
     ejecutadoPorApoyo: Boolean(envio?.enviadoPorUsuarioId && envio.enviadoPorUsuarioId !== asig.auditorId),
     nombreEjecutor: envio?.enviadoPorUsuario?.nombre || null,
@@ -364,36 +390,43 @@ export const listarAsignaciones = async (
         },
       };
     } else {
-      // HISTORIAL: Permite al auditor ver la trazabilidad completa (P1 y P2) de las áreas
-      // que tiene asignadas en el mes, evitando que periodos completados por otro auditor
-      // se muestren falsamente como "pendientes".
-      const misAsignacionesDelMes = await prisma.asignacionAuditoria.findMany({
-        where: {
-          auditorId,
-          objetivoAuditoria: {
-            ...(query.anio ? { anio: query.anio } : {}),
-            ...(query.mes ? { mes: query.mes } : {}),
-          },
-        },
-        select: {
-          objetivoAuditoria: {
-            select: { areaId: true },
-          },
-        },
-      });
-
-      const areaIdsDelAuditor = Array.from(
-        new Set(
-          misAsignacionesDelMes
-            .map((a) => a.objetivoAuditoria?.areaId)
-            .filter((id): id is number => id != null)
-        )
-      );
-
+      // HISTORIAL: Permite al auditor ver sus auditorías realizadas/asignadas
+      // filtradas por año (o año+mes), manteniendo paridad exacta por (areaId, anio, mes)
+      // para no traer meses donde el área perteneció a otro auditor.
       const filtroMesAnio = {
         ...(query.anio ? { anio: query.anio } : {}),
         ...(query.mes ? { mes: query.mes } : {}),
       };
+
+      const misAsignacionesEnRango = await prisma.asignacionAuditoria.findMany({
+        where: {
+          auditorId,
+          ...(Object.keys(filtroMesAnio).length > 0 ? { objetivoAuditoria: filtroMesAnio } : {}),
+        },
+        select: {
+          objetivoAuditoria: {
+            select: { areaId: true, anio: true, mes: true },
+          },
+        },
+      });
+
+      const paresUnicos = new Map<string, { areaId: number; anio: number; mes: number }>();
+      for (const a of misAsignacionesEnRango) {
+        const obj = a.objetivoAuditoria;
+        if (!obj) continue;
+        const key = `${obj.areaId}:${obj.anio}:${obj.mes}`;
+        if (!paresUnicos.has(key)) {
+          paresUnicos.set(key, { areaId: obj.areaId, anio: obj.anio, mes: obj.mes });
+        }
+      }
+
+      const condicionesPares = [...paresUnicos.values()].map((par) => ({
+        objetivoAuditoria: {
+          areaId: par.areaId,
+          anio: par.anio,
+          mes: par.mes,
+        },
+      }));
 
       where = {
         AND: [
@@ -403,15 +436,15 @@ export const listarAsignaciones = async (
           {
             OR: [
               { auditorId },
-              ...(areaIdsDelAuditor.length > 0
-                ? [
-                    {
-                      objetivoAuditoria: {
-                        areaId: { in: areaIdsDelAuditor },
-                      },
-                    },
-                  ]
-                : []),
+              {
+                objetivoAuditoria: {
+                  envioResultado: {
+                    enviadoPorUsuarioId: auditorId,
+                    invalidadoEn: null,
+                  },
+                },
+              },
+              ...condicionesPares,
             ],
           },
         ],
@@ -480,7 +513,7 @@ export const listarAsignaciones = async (
       const infoPeriodo = obtenerEstadoEjecucion(asig, ahora);
       return {
         ...asig,
-        ...mapearResultadoAuditoria(asig),
+        ...mapearResultadoAuditoria(asig, ahora),
         venceEn: venceEnEfectiva,
         infoPeriodo,
         invitacionActiva: asig.enlacesInvitado[0] ?? null,
@@ -498,8 +531,9 @@ export const listarAsignaciones = async (
     } else {
       const historial = rawMapped.filter((asig) => {
         if (asig.estado === EstadoAsignacionAuditoria.CANCELADA) return false;
-        // When filtering by a specific month, include all assignments (realized, pending, future, expired)
-        if (query.anio && query.mes) return true;
+        if (asig.estadoChip === 'NO_APLICA') return false;
+        // Al filtrar por año (con o sin mes), incluir todas las asignaciones vigentes del periodo
+        if (query.anio) return true;
         return (
           asig.estado === EstadoAsignacionAuditoria.COMPLETADA ||
           asig.estado === EstadoAsignacionAuditoria.VENCIDA ||
@@ -507,15 +541,22 @@ export const listarAsignaciones = async (
         );
       });
 
-      // Sort alphabetically by area name (A→Z)
+      // Ordenar: año DESC, mes DESC, fecha de realización más reciente primero, luego área A→Z
       historial.sort((a, b) => {
+        const anioDiff = b.objetivoAuditoria.anio - a.objetivoAuditoria.anio;
+        if (anioDiff !== 0) return anioDiff;
+        const mesDiff = b.objetivoAuditoria.mes - a.objetivoAuditoria.mes;
+        if (mesDiff !== 0) return mesDiff;
+        const timeA = a.fechaRealizacion ? new Date(a.fechaRealizacion).getTime() : 0;
+        const timeB = b.fechaRealizacion ? new Date(b.fechaRealizacion).getTime() : 0;
+        if (timeB !== timeA) return timeB - timeA;
         const nombreA = a.objetivoAuditoria.area?.nombre ?? '';
         const nombreB = b.objetivoAuditoria.area?.nombre ?? '';
         return nombreA.localeCompare(nombreB, 'es-MX');
       });
 
-      // When filtering by a specific month, return all records without pagination
-      if (query.anio && query.mes) {
+      // Cuando se filtra por año (con o sin mes), devolver todo sin truncar por paginación
+      if (query.anio) {
         return responderLista(res, historial, { pagina: 1, limite: historial.length, total: historial.length });
       }
 
