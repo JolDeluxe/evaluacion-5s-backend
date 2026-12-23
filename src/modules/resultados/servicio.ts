@@ -372,23 +372,18 @@ const construirEstadoMes = (
 const construirIncidenciasPorTipo = (
   objetivos: Awaited<ReturnType<typeof obtenerObjetivosMes>>,
 ) => {
-  const porTipo = {
-    [TipoArea.ADMINISTRATIVA]: new Map<number, {
+  type AcumuladorIncidencia = {
     preguntaId: number;
     pregunta: string;
     seccion: string;
-      areasEvaluadas: Set<number>;
-      areasAfectadas: Set<number>;
+    areasEvaluadas: Set<number>;
+    areasAfectadas: Map<number, { areaId: number; nombre: string; ocurrencias: number }>;
+    evaluacionesTotales: number;
     ocurrencias: number;
-    }>(),
-    [TipoArea.OPERATIVA]: new Map<number, {
-      preguntaId: number;
-      pregunta: string;
-      seccion: string;
-      areasEvaluadas: Set<number>;
-      areasAfectadas: Set<number>;
-      ocurrencias: number;
-    }>(),
+  };
+  const porTipo = {
+    [TipoArea.ADMINISTRATIVA]: new Map<number, AcumuladorIncidencia>(),
+    [TipoArea.OPERATIVA]: new Map<number, AcumuladorIncidencia>(),
   };
 
   for (const objetivo of objetivos) {
@@ -403,12 +398,20 @@ const construirIncidenciasPorTipo = (
         pregunta: pregunta.texto,
         seccion: pregunta.seccionFormulario.nombre,
         areasEvaluadas: new Set<number>(),
-        areasAfectadas: new Set<number>(),
+        areasAfectadas: new Map<number, { areaId: number; nombre: string; ocurrencias: number }>(),
+        evaluacionesTotales: 0,
         ocurrencias: 0,
       };
       actual.areasEvaluadas.add(objetivo.areaId);
+      actual.evaluacionesTotales += 1;
       if (!respuesta.cumple) {
-        actual.areasAfectadas.add(objetivo.areaId);
+        const areaActual = actual.areasAfectadas.get(objetivo.areaId) ?? {
+          areaId: objetivo.areaId,
+          nombre: objetivo.nombreAreaSnapshot,
+          ocurrencias: 0,
+        };
+        areaActual.ocurrencias += 1;
+        actual.areasAfectadas.set(objetivo.areaId, areaActual);
         actual.ocurrencias += 1;
       }
       incidencias.set(pregunta.id, actual);
@@ -425,7 +428,12 @@ const construirIncidenciasPorTipo = (
         seccion: incidencia.seccion,
         areasAfectadas: incidencia.areasAfectadas.size,
         areasEvaluadas: incidencia.areasEvaluadas.size,
+        evaluacionesTotales: incidencia.evaluacionesTotales,
         ocurrencias: incidencia.ocurrencias,
+        areasDetalle: [...incidencia.areasAfectadas.values()].sort((a, b) => {
+          if (b.ocurrencias !== a.ocurrencias) return b.ocurrencias - a.ocurrencias;
+          return a.nombre.localeCompare(b.nombre, 'es');
+        }),
         porcentajeAreas: incidencia.areasEvaluadas.size
           ? (incidencia.areasAfectadas.size / incidencia.areasEvaluadas.size) * 100
           : 0,

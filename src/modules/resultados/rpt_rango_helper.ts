@@ -505,23 +505,18 @@ export async function obtenerResultadosRangoGeneral(
   };
 
   // Top Incidencias del Rango (conservan el tipo de cada evaluación individual)
+  type AcumuladorIncidenciaRango = {
+    preguntaId: number;
+    pregunta: string;
+    seccion: string;
+    areasEvaluadas: Set<number>;
+    areasAfectadas: Map<number, { areaId: number; nombre: string; ocurrencias: number }>;
+    evaluacionesTotales: number;
+    ocurrencias: number;
+  };
   const porTipoIncidencias = {
-    [TipoArea.ADMINISTRATIVA]: new Map<number, {
-      preguntaId: number;
-      pregunta: string;
-      seccion: string;
-      areasEvaluadas: Set<number>;
-      areasAfectadas: Set<number>;
-      ocurrencias: number;
-    }>(),
-    [TipoArea.OPERATIVA]: new Map<number, {
-      preguntaId: number;
-      pregunta: string;
-      seccion: string;
-      areasEvaluadas: Set<number>;
-      areasAfectadas: Set<number>;
-      ocurrencias: number;
-    }>(),
+    [TipoArea.ADMINISTRATIVA]: new Map<number, AcumuladorIncidenciaRango>(),
+    [TipoArea.OPERATIVA]: new Map<number, AcumuladorIncidenciaRango>(),
   };
 
   const objetivosParaIncidencias = tipoAreaFilter
@@ -540,12 +535,20 @@ export async function obtenerResultadosRangoGeneral(
         pregunta: preg.texto,
         seccion: preg.seccionFormulario.nombre,
         areasEvaluadas: new Set<number>(),
-        areasAfectadas: new Set<number>(),
+        areasAfectadas: new Map<number, { areaId: number; nombre: string; ocurrencias: number }>(),
+        evaluacionesTotales: 0,
         ocurrencias: 0,
       };
       actual.areasEvaluadas.add(obj.areaId);
+      actual.evaluacionesTotales += 1;
       if (!resp.cumple) {
-        actual.areasAfectadas.add(obj.areaId);
+        const areaActual = actual.areasAfectadas.get(obj.areaId) ?? {
+          areaId: obj.areaId,
+          nombre: obj.nombreAreaSnapshot,
+          ocurrencias: 0,
+        };
+        areaActual.ocurrencias += 1;
+        actual.areasAfectadas.set(obj.areaId, areaActual);
         actual.ocurrencias += 1;
       }
       mapInc.set(preg.id, actual);
@@ -562,7 +565,12 @@ export async function obtenerResultadosRangoGeneral(
         seccion: inc.seccion,
         areasAfectadas: inc.areasAfectadas.size,
         areasEvaluadas: inc.areasEvaluadas.size,
+        evaluacionesTotales: inc.evaluacionesTotales,
         ocurrencias: inc.ocurrencias,
+        areasDetalle: [...inc.areasAfectadas.values()].sort((a, b) => {
+          if (b.ocurrencias !== a.ocurrencias) return b.ocurrencias - a.ocurrencias;
+          return a.nombre.localeCompare(b.nombre, 'es');
+        }),
         porcentajeAreas: inc.areasEvaluadas.size ? (inc.areasAfectadas.size / inc.areasEvaluadas.size) * 100 : 0,
       }))
       .sort((a, b) => {
